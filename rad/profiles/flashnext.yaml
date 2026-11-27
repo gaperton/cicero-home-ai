@@ -13,3 +13,5 @@ max-num-batched-tokens: 2048
 # Upstream's bundled refusal-direction vector, loaded but off; a request turns it on with
 # "control_vector": true (Open WebUI's qwen-local-uncensored model sends it).
 control-vector: off
+# Serves qwen-local:uncensored, the same model with the vector on (2.2.0).
+control-vector-variant: uncensored

@@ -20,6 +20,10 @@ Open WebUI and the radiance container (`docker compose`, `rad/compose.yaml`) in
 the foreground and exits as soon as either dies, so systemd restarts the
 whole stack. Both write to `logs/rad.log`.
 
+Open WebUI's speech-to-text runs on `seneca.local`, not here: Admin → Settings →
+Audio points the `OpenAI` engine at `http://seneca.local:8081/v1` (Whisper
+large-v3 q8_0 on CrispASR). The setting lives in Open WebUI's database.
+
 With the `flashnext` profile, radiance serves the 113.3 GiB model container
 `qwen3.8-next-flash-iqr-v4.rad` (IQR-V4 4-bit experts, int8 trunk, MTP head,
 vision tower) tensor-parallel across both cards:
@@ -37,8 +41,9 @@ vision tower) tensor-parallel across both cards:
 - **Speculative decoding** — the model's MTP head drafts 3 tokens per step.
 - **Refusals** — upstream's bundled refusal-projection control vector is loaded
   but off: `qwen-local` is the stock model, and a request that sends
-  `"control_vector": true` gets refusals projected out. Open WebUI shows that as
-  a second model, `qwen-local-uncensored`. It replaces the abliterated
+  `"control_vector": true`, or names the model `qwen-local:uncensored`, gets
+  refusals projected out. Open WebUI also has a workspace model,
+  `qwen-local-uncensored`, that sends the field. It replaces the abliterated
   `flashnext-uncensored` container, which has no build radiance 2.0 can load.
 - **Prefix cache** — finished conversations' KV moves from VRAM to a 16 GiB
   pinned host-RAM tier (~1.14M tokens), so a returning conversation skips its
@@ -48,25 +53,26 @@ vision tower) tensor-parallel across both cards:
   with many subtask sessions. Nothing
   is written to disk; a restart loses the cache.
 
-Full runs with `rad/bench-openai.py`, driver 31.60. 2.1.0 (2026-11-17) and
-2.0.0 (2026-11-15) serve the IQR-V4 container, each run right after a restart;
-1.17.0 served the FP8 `flashnext-uncensored` container (2026-11-15, after three
-days' uptime):
+Full runs with `rad/bench-openai.py`, driver 31.60. 2.2.0 (2026-11-21), 2.1.0
+(2026-11-17) and 2.0.0 (2026-11-15) serve the IQR-V4 container, each run right
+after a restart; 1.17.0 served the FP8 `flashnext-uncensored` container
+(2026-11-15, after three days' uptime):
 
 | | 1 stream | 2 | 4 | 8 |
 |---|---:|---:|---:|---:|
+| decode, aggregate tok/s, 2.2.0 | 176 | 268 | 373 | 492 |
+| decode, per request tok/s, 2.2.0 | 181 | 141 | 106 | 70 |
 | decode, aggregate tok/s, 2.1.0 | 175 | 251 | 345 | 488 |
-| decode, per request tok/s, 2.1.0 | 179 | 138 | 95 | 72 |
 | decode, aggregate tok/s, 2.0.0 | 165 | 254 | 327 | 483 |
 | decode, aggregate tok/s, 1.17.0 | 132 | 201 | 296 | 458 |
 
-On 2.1.0 prefill runs at 5.2–5.3K tok/s on 4K–53K-token prompts (2.0.0:
-5.1–5.3K, 1.17.0: 4.72–4.77K). A 25K prefill fired during a decode stream
-finishes in 6.3–6.8 s while that stream keeps 120–128 tok/s (2.0.0: 6.5–6.8 s
-at 116–139; 1.17.0: 6.6 s at 63 tok/s). 15 of 15 tool-call probes returned
+On 2.2.0 prefill runs at 5.1–5.2K tok/s on 4K–53K-token prompts (2.1.0:
+5.2–5.3K, 1.17.0: 4.72–4.77K). A 25K prefill fired during a decode stream
+finishes in 6.5–6.8 s while that stream keeps 125–137 tok/s (2.1.0: 6.3–6.8 s
+at 120–128; 1.17.0: 6.6 s at 63 tok/s). 15 of 15 tool-call probes returned
 well-formed calls. The quick run (`--conc 1,4 --reps 4 --prefill 16384`) gave
-173/343 aggregate tok/s at 1/4 streams and 5.34K tok/s prefill, against 161/340
-and 5.25K on 2.0.0 and 148/301 and 4.85K on 1.17.0. Decode is sampled at temperature
+205/370 aggregate tok/s at 1/4 streams and 5.18K tok/s prefill, against 173/343
+and 5.34K on 2.1.0, 161/340 and 5.25K on 2.0.0, and 148/301 and 4.85K on 1.17.0. Decode is sampled at temperature
 1.0, so MTP acceptance and per-prompt speed vary from run to run; the full run's
 three repetitions skip the fast `reason` prompt, so its single-stream median
 reads lower than the quick run's. Earlier quick runs: 1.15.0 150/335 and 4.72K,
@@ -131,7 +137,7 @@ tail -f logs/rad.log          # engine + Open WebUI log
 systemctl --user status cicero-rad.service
 curl -fsS http://127.0.0.1:8080/v1/models
 curl -fsS http://127.0.0.1:8080/health   # the process and each model's state
-./rad/bench-openai.py --label flashnext-rad-2.1.0   # benchmark; results append to bench-results.jsonl
+./rad/bench-openai.py --label flashnext-rad-2.2.0   # benchmark; results append to bench-results.jsonl
 ```
 
 Flash-Next was ready 30 s after a restart with the file in the page cache: the
@@ -205,7 +211,11 @@ a config without restarting, run the image with the two mounts and `--config
 
 `control-vector: off` loads Cudecnik's refusal projection (bundled with the
 image, layers 4..44) and leaves requests off; a request opts in with
-`"control_vector": true`. `POST /admin/control-vector {"enabled": true|false}`
+`"control_vector": true`. Since 2.2.0 `control-vector-variant: uncensored` also
+lists `qwen-local:uncensored` in `/v1/models`: a request naming it runs with
+the vector on and needs no field, so any client that can only pick a model can
+use it (the response's `model` reads `uncensored`; adding `"control_vector":
+false` is refused with 400). `POST /admin/control-vector {"enabled": true|false}`
 from this machine changes the default until the next restart. Open WebUI's
 `qwen-local-uncensored` is a workspace model on top of `qwen-local` whose
 Advanced Params carry the custom parameter `control_vector` = `true`; Open

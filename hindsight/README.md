@@ -9,11 +9,11 @@ and reranks on `seneca.local`.
 
 | Component | Endpoint | Runs as | Choice |
 | --- | --- | --- | --- |
-| Hindsight API | `http://cicero.local:8888` | `hindsight.service` | `hindsight-api` 0.10.1 from PyPI |
+| Hindsight API | `http://cicero.local:8888` | `hindsight.service` | `hindsight-api` 1.2.3 from PyPI |
 | Control Plane (web UI) | `http://cicero.local:9999` | `hindsight-ui.service` | `@vectorize-io/hindsight-control-plane`, same version as the API |
 | Database | local socket, `127.0.0.1:5432` | host PostgreSQL 18 | database `hindsight` with `vector` and `pg_trgm`, role `gaperton`, peer authentication |
 | LLM (Retain, Consolidation, Reflect) | `http://127.0.0.1:8080/v1` | `cicero-rad.service` | the active radiance profile (Qwen3.8-27B or Qwen3.8-Flash-Next), model id `qwen-local` |
-| Reranker | `http://seneca.local:8080/v1` | llama.cpp router on `seneca` | Qwen3-Reranker 0.6B Q8_0, model id `qwen3-reranker` |
+| Reranker | `http://seneca.local:8080/v1` | vLLM on `seneca` | `jinaai/jina-reranker-v3`, model id `jina-reranker-v3` |
 | Embeddings | in-process | `hindsight.service` | `BAAI/bge-m3` on CPU, 1024 dimensions |
 
 ## How the components connect
@@ -27,17 +27,20 @@ and reranks on `seneca.local`.
           +--> PostgreSQL (local socket)             memories, vectors, llm_requests
           +--> bge-m3 on CPU (in-process)            embeddings
           +--> radiance :8080  qwen-local            Retain, Consolidation, Reflect
-          +--> seneca.local:8080  qwen3-reranker     Recall reranking
+          +--> seneca.local:8080  jina-reranker-v3   Recall reranking
 ```
 
 - **Retain** extracts facts with the local Qwen, with thinking disabled.
 - **Consolidation** merges facts into observations with the local Qwen, with
   thinking disabled, one fact per batch.
-- **Recall** embeds the query on CPU, gathers up to 150 candidates from
-  PostgreSQL, and reranks them in one `/v1/rerank` request to `seneca`.
-  Documents are truncated to 3072 tokens so each query+document pair fits the
-  reranker's 4096-token batch; one oversized pair fails the whole request.
-  Rerank queries and candidate memories cross the LAN to `seneca`.
+- **Recall** embeds the query on CPU, fuses the retrieval arms with RRF, keeps
+  the top 100 candidates, and reranks them in one `/v1/rerank` request to Jina
+  on `seneca`. Jina v3 is listwise: the query and all 100 candidates share one
+  32K-token context, and an overflow fails the request with HTTP 400 (100
+  candidates peaked at 21K tokens on real banks). When the request fails
+  (overflow, or `seneca` down), chain member 1 (`rrf`) keeps the fused order,
+  so the recall still answers. Rerank queries and candidate memories cross the
+  LAN to `seneca`.
 - **Reflect** runs its agent loop on the local Qwen at the model's default
   thinking effort. Mental-model refresh runs the Reflect pipeline with the same
   model. radiance rejects `reasoning_effort: "max"` (it takes `none`,
@@ -70,8 +73,9 @@ switching.
 | `CONSOLIDATION_LLM_BATCH_SIZE` | `1` |
 | `RETAIN_MISSION` | `Every fact object must end with "causal_relations" followed by "from_attachments": write "from_attachments": null when the content has no attachments.` |
 | `EMBEDDINGS_PROVIDER` / `EMBEDDINGS_LOCAL_MODEL` | `local`, `BAAI/bge-m3`, CPU forced |
-| `RERANKER_PROVIDER` / `RERANKER_LITELLM_API_BASE` / `RERANKER_LITELLM_MODEL` | `litellm`, `http://seneca.local:8080/v1`, `qwen3-reranker` |
-| `RERANKER_MAX_CANDIDATES` / `RERANKER_LITELLM_MAX_TOKENS_PER_DOC` | `150`, `3072` |
+| `RERANKER_PROVIDER` / `RERANKER_LITELLM_API_BASE` / `RERANKER_LITELLM_MODEL` | `litellm`, `http://seneca.local:8080/v1`, `jina-reranker-v3` |
+| `RERANKER_1_PROVIDER` | `rrf` (fused order when Jina fails) |
+| `RERANKER_MAX_CANDIDATES` / `RERANKER_LITELLM_MAX_TOKENS_PER_DOC` | `100`, `3072` |
 
 All names carry the `HINDSIGHT_API_` prefix.
 
@@ -81,9 +85,15 @@ the model tries to close a fact without it, the grammar only allows whitespace
 and generation loops until `max_tokens`. Naming the field removed the loops (0 of
 64 against 2 of 8 without it). It is kept on radiance, where it is harmless. A
 bank with its own retain mission overrides this setting and needs the same
-sentence appended; `teams-chat` has it. The reranker's own settings (one slot,
-4096-token context and batch) live in `seneca`'s router preset; keep
-`RERANKER_LITELLM_MAX_TOKENS_PER_DOC` below its batch size.
+sentence appended; `teams-chat` has it.
+
+Jina replaced Qwen as the primary reranker on 2026-11-21 (see
+[`experiments/reranker-jina-v3.md`](experiments/reranker-jina-v3.md)). After
+reranking, Hindsight multiplies each score by recency and temporal boosts
+(±10% each). Qwen gives dozens of candidates per query scores above 0.99, so
+those boosts reordered its top results by date, and the source memory reached
+the top 10 in 53% of test queries. Jina's scores do not saturate, and Jina's
+final order kept it in the top 10 in 98%. Qwen no longer runs on `seneca`.
 
 Changing the embedding model after memories exist requires re-embedding the
 stored data and rebuilding its vector indexes.
@@ -124,7 +134,7 @@ Health checks:
 ```bash
 curl -fsS http://cicero.local:8888/health       # API and database pool
 curl -fsS http://127.0.0.1:8080/health          # radiance
-curl -fsS http://seneca.local:8080/health       # reranker on seneca
+curl -fsS http://seneca.local:8080/health       # reranker (Jina) on seneca
 ```
 
 The default API namespace is `http://cicero.local:8888/v1/default`; the schema
